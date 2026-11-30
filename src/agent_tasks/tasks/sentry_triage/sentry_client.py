@@ -38,6 +38,20 @@ def _clip(value: Any, limit: int = MAX_STR_LEN) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _extract_release_str(raw_release: Any, tags: dict[str, str] | None = None) -> str:
+    """Extract a clean release version string from Sentry's string-or-dict `release` field."""
+    if isinstance(raw_release, dict):
+        candidate = raw_release.get("version") or raw_release.get("shortVersion") or ""
+        text = _clip(candidate, 120).strip()
+    elif isinstance(raw_release, str):
+        text = _clip(raw_release, 120).strip()
+    else:
+        text = ""
+    if not text and tags:
+        text = _clip(tags.get("release"), 120).strip()
+    return text
+
+
 def sanitize_sentry_issue_and_event(
     issue: dict[str, Any],
     event: dict[str, Any] | None,
@@ -113,7 +127,7 @@ def sanitize_sentry_issue_and_event(
         first_seen=_clip(issue.get("firstSeen"), 64),
         last_seen=_clip(issue.get("lastSeen"), 64),
         event_id=_clip(event.get("eventID") or event.get("id"), 80),
-        release=_clip(event.get("release"), 120),
+        release=_extract_release_str(event.get("release"), tags),
         environment=tags.get("environment", ""),
         tags=tags,
         exceptions=exceptions,

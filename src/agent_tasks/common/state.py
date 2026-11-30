@@ -286,6 +286,12 @@ class StateStore:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_issue_turn
+                ON usage_ledger (issue_id, turn, task_kind);
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS billing_alerts (
                     cycle_key TEXT NOT NULL,
                     alert_key TEXT NOT NULL,
@@ -1100,6 +1106,35 @@ class StateStore:
             ).fetchone()
             return (int(row["p"]), int(row["c"]), int(row["o"]), int(row["t"]))
 
+    def get_recorded_turn_cost(
+        self,
+        issue_id: str,
+        turn: int,
+        *,
+        task_kind: str | None = None,
+    ) -> float | None:
+        """Return previously recorded USD cost for `(issue_id, turn)` if already logged."""
+        with self._connect() as conn:
+            if task_kind is not None:
+                row = conn.execute(
+                    """
+                    SELECT cost_usd FROM usage_ledger
+                    WHERE issue_id = ? AND turn = ? AND task_kind = ?
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (issue_id, turn, task_kind),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT cost_usd FROM usage_ledger
+                    WHERE issue_id = ? AND turn = ? AND task_kind != 'manual_sync'
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (issue_id, turn),
+                ).fetchone()
+            return float(row["cost_usd"]) if row is not None else None
+
     def record_usage_entry(
         self,
         *,
@@ -1116,9 +1151,25 @@ class StateStore:
         cost_usd: float,
         note: str | None = None,
         recorded_at: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Insert a usage ledger row, deduplicating worker turns per `(issue_id, turn, task_kind)`.
+
+        Returns True if a new row was inserted, or False if that worker turn was already recorded.
+        `manual_sync` adjustments are always appended.
+        """
         ts = recorded_at or self._now()
         with self._connect() as conn:
+            if task_kind != "manual_sync":
+                existing = conn.execute(
+                    """
+                    SELECT 1 FROM usage_ledger
+                    WHERE issue_id = ? AND turn = ? AND task_kind = ?
+                    LIMIT 1
+                    """,
+                    (issue_id, turn, task_kind),
+                ).fetchone()
+                if existing is not None:
+                    return False
             conn.execute(
                 """
                 INSERT INTO usage_ledger (
@@ -1143,6 +1194,7 @@ class StateStore:
                     note,
                 ),
             )
+            return True
 
     def get_cycle_usage_summary(self, cycle_key: str) -> dict[str, Any]:
         with self._connect() as conn:

@@ -1,12 +1,17 @@
 FROM python:3.12-slim
 
+ARG DEBIAN_FRONTEND=noninteractive
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ca-certificates \
     curl \
+    gnupg \
     build-essential \
     dbus-x11 \
     libsecret-tools \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
     && chmod 0755 /usr/local/bin/agy \
@@ -30,5 +35,6 @@ COPY --chown=agy:agy src ./src
 RUN uv pip install --system --no-cache --no-deps .
 
 USER 1000:1000
+RUN node --version && npm --version
 WORKDIR /work
 CMD ["agent-tasks-worker"]

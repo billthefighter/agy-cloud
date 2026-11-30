@@ -5,10 +5,13 @@ import contextlib
 import json
 import logging
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import tomllib
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +25,13 @@ from agent_tasks.common.config import (
     resolve_worker_model_for_sdk,
 )
 from agent_tasks.common.memory import load_worker_memory_context
-from agent_tasks.common.models import TokenUsageSummary, TriageReport, WorkerEnvelope
+from agent_tasks.common.models import (
+    TokenUsageSummary,
+    TriageReport,
+    WorkerEnvelope,
+    build_salvage_triage_report,
+    is_budget_stop_reason,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -228,15 +237,107 @@ def _format_step_text(step_update: dict[str, Any], buffered_text: str) -> str:
 
 DEFAULT_PROJECT_VENV_DIR = Path("/tmp/agy-work-venv")
 DEFAULT_VENV_SYNC_TIMEOUT_SECONDS = 120
+DEFAULT_WORKER_MAX_MODEL_CALLS = 80
+DEFAULT_WORKER_MAX_TOOL_CALLS = 160
+DEFAULT_WORKER_MAX_TOTAL_TOKENS = 1_000_000
+
+_SAFE_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_VERIFY_HINT_SPLIT_RE = re.compile(r"\s*(?:&&|;|\n)\s*")
 
 
-def _resolve_pyproject_dir(work_dir: Path, focus_subdir: str = "") -> Path | None:
+def _parse_positive_int_env(
+    env: Mapping[str, str],
+    key: str,
+    default: int,
+) -> int:
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        log.warning("worker.invalid_int_env", key=key, value=raw, default=default)
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _resolve_sdk_budget_config(
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, int, int]:
+    """Resolve `(max_model_calls, max_tool_calls, max_total_tokens)` from environment."""
+    source = os.environ if env is None else env
+    return (
+        _parse_positive_int_env(source, "WORKER_MAX_MODEL_CALLS", DEFAULT_WORKER_MAX_MODEL_CALLS),
+        _parse_positive_int_env(source, "WORKER_MAX_TOOL_CALLS", DEFAULT_WORKER_MAX_TOOL_CALLS),
+        _parse_positive_int_env(source, "WORKER_MAX_TOTAL_TOKENS", DEFAULT_WORKER_MAX_TOTAL_TOKENS),
+    )
+
+
+def _extract_verify_hint_cd_subdir(verify_hint: str) -> str:
+    """Extract a safe relative subdirectory from a leading `cd <dir> && ...` in `verify_hint`."""
+    for segment in _VERIFY_HINT_SPLIT_RE.split(verify_hint or ""):
+        clean = segment.strip()
+        if not clean:
+            continue
+        try:
+            tokens = shlex.split(clean)
+        except ValueError:
+            tokens = clean.split()
+        if len(tokens) >= 2 and tokens[0] == "cd":
+            candidate = tokens[1].strip().strip("/")
+            if candidate and not tokens[1].startswith("/") and ".." not in Path(candidate).parts:
+                return candidate
+    return ""
+
+
+def _extract_uv_workspace_packages(verify_hint: str) -> list[str]:
+    """Extract validated `--package <name>` args from `uv sync ...` segments in `verify_hint`."""
+    packages: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_name: str) -> None:
+        name = raw_name.strip()
+        if name and _SAFE_PACKAGE_NAME_RE.match(name) and name not in seen:
+            seen.add(name)
+            packages.append(name)
+
+    for segment in _VERIFY_HINT_SPLIT_RE.split(verify_hint or ""):
+        clean = segment.strip()
+        if not clean:
+            continue
+        try:
+            tokens = shlex.split(clean)
+        except ValueError:
+            tokens = clean.split()
+        if len(tokens) < 2 or tokens[0] != "uv" or tokens[1] != "sync":
+            continue
+        idx = 2
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--package" and idx + 1 < len(tokens):
+                _add(tokens[idx + 1])
+                idx += 2
+                continue
+            if tok.startswith("--package="):
+                _add(tok.split("=", 1)[1])
+            idx += 1
+    return packages
+
+
+def _resolve_pyproject_dir(
+    work_dir: Path,
+    focus_subdir: str = "",
+    verify_hint: str = "",
+) -> Path | None:
     """Return the project directory containing `pyproject.toml`, preferring `focus_subdir`."""
-    clean_focus = (focus_subdir or "").strip().strip("/")
-    if clean_focus:
-        focused = work_dir / clean_focus
-        if (focused / "pyproject.toml").is_file():
-            return focused
+    for candidate_subdir in (
+        (focus_subdir or "").strip().strip("/"),
+        _extract_verify_hint_cd_subdir(verify_hint),
+    ):
+        if candidate_subdir:
+            focused = work_dir / candidate_subdir
+            if (focused / "pyproject.toml").is_file():
+                return focused
     if (work_dir / "pyproject.toml").is_file():
         return work_dir
     return None
@@ -259,6 +360,8 @@ async def _prepare_project_venv(
     work_dir: Path,
     *,
     focus_subdir: str = "",
+    verify_hint: str = "",
+    packages: Sequence[str] | None = None,
     venv_dir: Path | None = None,
     timeout_seconds: int | None = None,
 ) -> Path | None:
@@ -267,8 +370,10 @@ async def _prepare_project_venv(
     Guardrails:
     - Installs into `/tmp/agy-work-venv` (`UV_PROJECT_ENVIRONMENT`) so `.venv` never pollutes
       `/work` or gets picked up by `git add -N .` / `git diff HEAD`.
-    - Skips multi-package `[tool.uv.workspace]` monorepos (where `verify_hint` selects specific
-      `--package` subsets) to avoid OOMing or downloading unrelated workspace members.
+    - For multi-package `[tool.uv.workspace]` monorepos, only pre-warms when explicit `--package`
+      targets are provided via `packages`, `verify_hint`, or `WORKER_UV_SYNC_PACKAGES` (and
+      `uv.lock` exists so `--frozen` never dirties `/work`), avoiding OOMing or downloading
+      unrelated workspace members.
     - Non-fatal and bounded by timeout so unusual build deps never block the worker from starting.
     """
     if os.environ.get("WORKER_AUTO_VENV", "1").strip().lower() in {"0", "false", "no", "off"}:
@@ -276,14 +381,29 @@ async def _prepare_project_venv(
     if shutil.which("uv") is None:
         return None
 
-    project_dir = _resolve_pyproject_dir(work_dir, focus_subdir)
+    project_dir = _resolve_pyproject_dir(work_dir, focus_subdir, verify_hint)
     if project_dir is None:
         return None
 
     is_workspace, has_dev_extra = _inspect_pyproject(project_dir / "pyproject.toml")
+    ws_packages: list[str] = []
     if is_workspace:
-        log.info("worker.venv_sync_skipped_workspace", project_dir=str(project_dir))
-        return None
+        raw_candidates: list[str] = []
+        if packages is not None:
+            raw_candidates.extend(str(p).strip() for p in packages)
+        else:
+            raw_candidates.extend(_extract_uv_workspace_packages(verify_hint))
+            env_pkgs = os.environ.get("WORKER_UV_SYNC_PACKAGES", "").strip()
+            if env_pkgs:
+                raw_candidates.extend(re.split(r"[\s,]+", env_pkgs))
+        seen_pkgs: set[str] = set()
+        for candidate in raw_candidates:
+            if candidate and _SAFE_PACKAGE_NAME_RE.match(candidate) and candidate not in seen_pkgs:
+                seen_pkgs.add(candidate)
+                ws_packages.append(candidate)
+        if not ws_packages:
+            log.info("worker.venv_sync_skipped_workspace", project_dir=str(project_dir))
+            return None
 
     target_venv = venv_dir or Path(
         os.environ.get("WORKER_PROJECT_VENV_DIR", str(DEFAULT_PROJECT_VENV_DIR))
@@ -326,6 +446,36 @@ async def _prepare_project_venv(
         return proc.returncode or 0, err_tail
 
     try:
+        if is_workspace:
+            if not has_lock:
+                log.info(
+                    "worker.venv_sync_skipped_workspace_no_lock",
+                    project_dir=str(project_dir),
+                    packages=ws_packages,
+                )
+                return None
+            pkg_args = [arg for pkg in ws_packages for arg in ("--package", pkg)]
+            rc, err_tail = await _run_cmd(
+                ["uv", "sync", "--frozen", "--no-progress", *pkg_args, *extra_args]
+            )
+            if rc == 0 and (target_venv / "bin").is_dir():
+                log.info(
+                    "worker.venv_synced",
+                    project_dir=str(project_dir),
+                    venv_dir=str(target_venv),
+                    mode="uv_sync_frozen_workspace",
+                    packages=ws_packages,
+                )
+                return target_venv
+            log.warning(
+                "worker.venv_sync_workspace_failed",
+                project_dir=str(project_dir),
+                packages=ws_packages,
+                returncode=rc,
+                error=err_tail,
+            )
+            return None
+
         if has_lock:
             rc, err_tail = await _run_cmd(["uv", "sync", "--frozen", "--no-progress", *extra_args])
             if rc == 0 and (target_venv / "bin").is_dir():
@@ -675,6 +825,7 @@ async def _run_sdk_worker(
 
     api_key, use_vertex = resolve_gemini_auth(os.environ)
     sdk_model = resolve_worker_model_for_sdk(worker_model)
+    max_model_calls, max_tool_calls, max_total_tokens = _resolve_sdk_budget_config()
     agent_cfg = LocalAgentConfig(
         model=sdk_model,
         api_key=api_key,
@@ -690,9 +841,9 @@ async def _run_sdk_worker(
         policies=policies,
         budget_config=types.BudgetConfig(
             scope=types.BudgetScope.FORWARD_LOOKING,
-            max_model_calls=45,
-            max_tool_calls=90,
-            max_total_tokens=400_000,
+            max_model_calls=max_model_calls,
+            max_tool_calls=max_tool_calls,
+            max_total_tokens=max_total_tokens,
         ),
     )
 
@@ -750,7 +901,11 @@ async def run_worker() -> None:
         verify_hint=verify_hint,
     )
 
-    project_venv = await _prepare_project_venv(work_dir, focus_subdir=focus_subdir)
+    project_venv = await _prepare_project_venv(
+        work_dir,
+        focus_subdir=focus_subdir,
+        verify_hint=verify_hint,
+    )
     if project_venv is not None:
         prompt = (
             f"Pre-installed Python virtual environment is active on `PATH` at `{project_venv}` "
@@ -812,6 +967,21 @@ async def run_worker() -> None:
         diff_text, diff_stats = _capture_git_diff(work_dir)
         patch_path = artifacts_dir / "fix.patch"
         patch_path.write_text(diff_text, encoding="utf-8")
+        has_patch = bool(diff_text.strip())
+
+        if report is None and has_patch and is_budget_stop_reason(stop_reason):
+            report = build_salvage_triage_report(
+                stop_reason=stop_reason,
+                diff_text=diff_text,
+                diff_stats=diff_stats,
+            )
+            log.warning(
+                "worker.salvaged_patch_after_budget_stop",
+                issue_id=issue_id,
+                turn=turn,
+                stop_reason=stop_reason,
+                affected_files=report.affected_files,
+            )
 
         envelope = WorkerEnvelope(
             issue_id=issue_id,
@@ -820,7 +990,7 @@ async def run_worker() -> None:
             model=effective_model,
             worker_backend=worker_backend,
             stop_reason=stop_reason,
-            has_patch=bool(diff_text.strip()),
+            has_patch=has_patch,
             patch_stats=diff_stats,
             report=report,
             usage=usage_summary,

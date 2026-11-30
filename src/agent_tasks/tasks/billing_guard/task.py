@@ -222,6 +222,21 @@ class BillingMonitorTask:
         now: datetime | None = None,
     ) -> float:
         """Record incremental token usage & USD cost for one worker turn and evaluate alerts."""
+        existing_cost = self.state.get_recorded_turn_cost(
+            record.issue_id,
+            record.turn,
+            task_kind=record.task_kind,
+        )
+        if existing_cost is not None:
+            log.info(
+                "billing.usage_turn_already_recorded",
+                issue_id=record.issue_id,
+                turn=record.turn,
+                task_kind=record.task_kind,
+                cost_usd=round(existing_cost, 6),
+            )
+            return existing_cost
+
         cfg = self.load_targets()
         cycle = compute_billing_cycle(now, cfg.billing.cycle_anchor_day)
         model = (
@@ -242,7 +257,7 @@ class BillingMonitorTask:
             now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
             recorded_at = now_utc.isoformat()
 
-        self.state.record_usage_entry(
+        inserted = self.state.record_usage_entry(
             cycle_key=cycle.cycle_key,
             issue_id=record.issue_id,
             turn=record.turn,
@@ -256,7 +271,15 @@ class BillingMonitorTask:
             cost_usd=cost_usd,
             recorded_at=recorded_at,
         )
-        await self.evaluate_and_alert(now=now, targets=cfg)
+        if inserted:
+            try:
+                await self.evaluate_and_alert(now=now, targets=cfg)
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "billing.evaluate_alert_failed",
+                    issue_id=record.issue_id,
+                    turn=record.turn,
+                )
         return cost_usd
 
     def format_short_status(self, now: datetime | None = None) -> str:

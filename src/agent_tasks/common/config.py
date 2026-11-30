@@ -169,11 +169,14 @@ class SentryGlobalConfig(pydantic.BaseModel):
     organization_slug: str = "lodbrok"
     base_url: str = "https://us.sentry.io"
     poll_interval_seconds: int = 180
-    lookback_query: str = "is:unresolved firstSeen:-24h"
+    lookback_query: str = "is:unresolved level:[error,fatal] firstSeen:-24h"
     max_issues_per_poll: int = 5
     settle_seconds: int = 180
     min_events_bypass_settle: int = 2
     regression_cooldown_seconds: int = 3600
+    ignore_title_patterns: list[str] = pydantic.Field(default_factory=list)
+    ignore_frame_path_patterns: list[str] = pydantic.Field(default_factory=list)
+    max_release_lag_commits: int = 50
     worker_backend: WorkerBackend = "sdk"
 
 

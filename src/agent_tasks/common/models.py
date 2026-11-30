@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import mimetypes
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -167,3 +168,78 @@ class WorkerEnvelope(pydantic.BaseModel):
     report: TriageReport | None = None
     usage: TokenUsageSummary = pydantic.Field(default_factory=TokenUsageSummary)
     error: str | None = None
+
+
+_BUDGET_STOP_TOKENS = (
+    "MAX_MODEL_CALLS",
+    "MAX_TOOL_CALLS",
+    "MAX_TOTAL_TOKENS",
+    "BUDGET",
+)
+_DIFF_GIT_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+
+def is_budget_stop_reason(stop_reason: str | None) -> bool:
+    """Return True if `stop_reason` indicates the worker halted due to a budget limit."""
+    upper = (stop_reason or "").strip().upper()
+    return any(token in upper for token in _BUDGET_STOP_TOKENS)
+
+
+def extract_affected_files_from_diff(diff_text: str) -> list[str]:
+    """Extract deduplicated relative file paths from a unified git diff."""
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str) -> None:
+        path = raw_path.strip().strip('"')
+        if not path or path == "/dev/null":
+            return
+        if path.startswith(("a/", "b/")):
+            path = path[2:]
+        if path and path not in seen:
+            seen.add(path)
+            files.append(path)
+
+    for line in (diff_text or "").splitlines():
+        match = _DIFF_GIT_HEADER_RE.match(line)
+        if match:
+            _add(match.group(2))
+            continue
+        if line.startswith("+++ "):
+            target = line[4:].split("\t", 1)[0].strip()
+            if target != "/dev/null":
+                _add(target)
+    return files
+
+
+def build_salvage_triage_report(
+    *,
+    stop_reason: str | None,
+    diff_text: str,
+    diff_stats: str = "",
+) -> TriageReport:
+    """Synthesize a low-confidence fallback TriageReport to salvage a non-empty `fix.patch`."""
+    reason_label = (stop_reason or "UNSPECIFIED").strip() or "UNSPECIFIED"
+    affected_files = extract_affected_files_from_diff(diff_text)
+    stat_lines = [ln.strip() for ln in (diff_stats or "").splitlines() if ln.strip()]
+    stat_suffix = f" ({stat_lines[-1]})" if stat_lines else ""
+    return TriageReport(
+        root_cause=(
+            f"Worker halted with stop_reason `{reason_label}` before emitting a structured "
+            f"TriageReport; salvaged non-empty `fix.patch` from `/work` for human review."
+        ),
+        confidence="low",
+        affected_files=affected_files,
+        fix_summary=(
+            f"Salvaged unverified patch produced before worker stopped with "
+            f"`{reason_label}`{stat_suffix}. Review the diff or reply in-thread to run verification."
+        ),
+        verification_commands=[],
+        tests_passed=False,
+        risk_notes=(
+            f"WARNING: Worker terminated early (`{reason_label}`) without completing its final "
+            f"TriageReport. Tests are unverified — inspect the salvaged `fix.patch` carefully "
+            f"before opening a Draft PR, or reply in-thread to continue."
+        ),
+        should_notify=True,
+    )

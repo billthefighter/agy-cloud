@@ -7,7 +7,7 @@ import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pydantic
@@ -32,6 +32,7 @@ from agent_tasks.common.models import (
     SanitizedSentryBundle,
     TriageReport,
     WorkerEnvelope,
+    build_salvage_triage_report,
 )
 from agent_tasks.common.state import IssueRecord, StateStore
 from agent_tasks.tasks.sentry_triage.git_ops import (
@@ -96,6 +97,66 @@ def resolve_target_config(
 
 
 MAX_AUTO_FOLLOWUPS = 3
+_LEGACY_RELEASE_VERSION_RE = re.compile(
+    r"""['"](?:version|shortVersion)['"]\s*:\s*['"]([^'"]+)['"]"""
+)
+
+
+def _normalize_ref_value(raw: Any) -> str:
+    """Normalize a release/ref value, unwrapping Sentry dict objects or legacy dict reprs."""
+    if isinstance(raw, dict):
+        candidate = raw.get("version") or raw.get("shortVersion") or ""
+        return str(candidate).strip()
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if text.startswith("{") and ("version" in text or "shortVersion" in text):
+        match = _LEGACY_RELEASE_VERSION_RE.search(text)
+        if match:
+            return match.group(1).strip()
+    return text
+
+
+def _compile_regex_patterns(patterns: list[str]) -> list[re.Pattern[str]]:
+    compiled: list[re.Pattern[str]] = []
+    for raw in patterns:
+        pat = (raw or "").strip()
+        if not pat:
+            continue
+        try:
+            compiled.append(re.compile(pat, re.IGNORECASE))
+        except re.error as exc:
+            log.warning("sentry.invalid_ignore_pattern", pattern=pat, error=str(exc))
+    return compiled
+
+
+def _match_any_pattern(text: str, patterns: list[re.Pattern[str]]) -> str | None:
+    if not text or not patterns:
+        return None
+    for pat in patterns:
+        if pat.search(text):
+            return pat.pattern
+    return None
+
+
+def _match_bundle_frame_patterns(
+    bundle: SanitizedSentryBundle,
+    patterns: list[re.Pattern[str]],
+) -> tuple[str, str] | None:
+    """Return `(pattern, matched_text)` if culprit or any stack frame matches an ignore regex."""
+    if not patterns:
+        return None
+    culprit_match = _match_any_pattern(bundle.culprit, patterns)
+    if culprit_match is not None:
+        return culprit_match, bundle.culprit
+    for exc in bundle.exceptions:
+        for frame in exc.frames:
+            frame_match = _match_any_pattern(frame.filename, patterns)
+            if frame_match is not None:
+                return frame_match, frame.filename
+    return None
 
 
 class SentryTriageTask:
@@ -132,7 +193,7 @@ class SentryTriageTask:
                 meta = json.loads(record.last_event_meta)
                 if isinstance(meta, dict):
                     for key in ("release", "head_sha", "image", "fingerprint"):
-                        val = str(meta.get(key) or "").strip()
+                        val = _normalize_ref_value(meta.get(key))
                         if val:
                             return val
             except (ValueError, TypeError):
@@ -141,8 +202,10 @@ class SentryTriageTask:
         if bundle_file.exists():
             try:
                 raw = json.loads(bundle_file.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("release"):
-                    return str(raw["release"]).strip()
+                if isinstance(raw, dict):
+                    val = _normalize_ref_value(raw.get("release"))
+                    if val:
+                        return val
             except (OSError, ValueError):
                 pass
         return None
@@ -604,6 +667,9 @@ class SentryTriageTask:
         new_issues = 0
         debounced_issues = 0
         deduped_issues = 0
+        filtered_issues = 0
+        title_ignore_patterns = _compile_regex_patterns(targets.sentry.ignore_title_patterns)
+        frame_ignore_patterns = _compile_regex_patterns(targets.sentry.ignore_frame_path_patterns)
         for project_slug, proj_cfg in targets.projects.items():
             if not proj_cfg.enabled:
                 continue
@@ -622,6 +688,32 @@ class SentryTriageTask:
             for raw_issue in issues:
                 issue_id = str(raw_issue.get("id") or "")
                 if not issue_id:
+                    continue
+
+                raw_title = str(raw_issue.get("title") or "")
+                matched_title_pat = _match_any_pattern(raw_title, title_ignore_patterns)
+                if matched_title_pat is not None:
+                    filtered_issues += 1
+                    log.info(
+                        "sentry.issue_ignored_title",
+                        issue_id=issue_id,
+                        project=project_slug,
+                        pattern=matched_title_pat,
+                        title=raw_title[:200],
+                    )
+                    continue
+
+                raw_culprit = str(raw_issue.get("culprit") or "")
+                matched_culprit_pat = _match_any_pattern(raw_culprit, frame_ignore_patterns)
+                if matched_culprit_pat is not None:
+                    filtered_issues += 1
+                    log.info(
+                        "sentry.issue_ignored_frame_path",
+                        issue_id=issue_id,
+                        project=project_slug,
+                        pattern=matched_culprit_pat,
+                        matched_path=raw_culprit[:200],
+                    )
                     continue
 
                 # Stage A: Settle / debounce transient 1-event deploy blips
@@ -672,6 +764,33 @@ class SentryTriageTask:
                     bundle = await sentry.fetch_sanitized_bundle(raw_issue, project_slug)
                 except Exception:
                     log.exception("sentry.bundle_failed", issue_id=issue_id)
+                    continue
+
+                bundle_title_pat = _match_any_pattern(bundle.title, title_ignore_patterns)
+                if bundle_title_pat is not None:
+                    filtered_issues += 1
+                    log.info(
+                        "sentry.issue_ignored_title",
+                        issue_id=issue_id,
+                        short_id=bundle.short_id,
+                        project=project_slug,
+                        pattern=bundle_title_pat,
+                        title=bundle.title[:200],
+                    )
+                    continue
+
+                frame_match = _match_bundle_frame_patterns(bundle, frame_ignore_patterns)
+                if frame_match is not None:
+                    filtered_issues += 1
+                    matched_pat, matched_path = frame_match
+                    log.info(
+                        "sentry.issue_ignored_frame_path",
+                        issue_id=issue_id,
+                        short_id=bundle.short_id,
+                        project=project_slug,
+                        pattern=matched_pat,
+                        matched_path=matched_path[:200],
+                    )
                     continue
 
                 dedup_key = compute_sentry_dedup_key(proj_cfg.github_repo, bundle)
@@ -781,6 +900,7 @@ class SentryTriageTask:
             new_issues=new_issues,
             debounced_issues=debounced_issues,
             deduped_issues=deduped_issues,
+            filtered_issues=filtered_issues,
             running_jobs=self.state.count_running(),
         )
 
@@ -981,6 +1101,24 @@ class SentryTriageTask:
                                 default_branch=record.default_branch,
                             )
                             if lag_info is not None:
+                                max_lag = targets.sentry.max_release_lag_commits
+                                if max_lag > 0 and lag_info.commits_behind > max_lag:
+                                    self.state.mark_status(
+                                        record.issue_id,
+                                        IssueStatus.SILENT,
+                                        resolved_ref=bundle.release or lag_info.release_sha,
+                                        banner_note=lag_info.to_slack_banner() or None,
+                                    )
+                                    log.info(
+                                        "sentry.skipped_stale_release",
+                                        issue_id=record.issue_id,
+                                        short_id=record.short_id,
+                                        project=record.project_slug,
+                                        release_sha=lag_info.release_sha,
+                                        commits_behind=lag_info.commits_behind,
+                                        max_release_lag_commits=max_lag,
+                                    )
+                                    continue
                                 prompt_note = lag_info.to_prompt_note()
                                 if prompt_note:
                                     (art_dir / "release_context.txt").write_text(
@@ -1075,15 +1213,37 @@ class SentryTriageTask:
                 and not is_account_billed
                 and envelope.usage.total_tokens > 0
             ):
-                turn_cost = await self.billing_guard.record_worker_turn(
-                    record=record,
-                    envelope=envelope,
-                    default_model=model_used,
+                try:
+                    turn_cost = await self.billing_guard.record_worker_turn(
+                        record=record,
+                        envelope=envelope,
+                        default_model=model_used,
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception(
+                        "triage.billing_record_failed",
+                        issue_id=record.issue_id,
+                        turn=record.turn,
+                    )
+
+            has_patch = bool(diff_text.strip())
+            report: TriageReport | None = envelope.report if envelope is not None else None
+            if terminal == "succeeded" and envelope is not None and report is None and has_patch:
+                report = build_salvage_triage_report(
+                    stop_reason=envelope.stop_reason,
+                    diff_text=diff_text,
+                    diff_stats=envelope.patch_stats,
+                )
+                log.warning(
+                    "triage.salvaged_patch_without_report",
+                    issue_id=record.issue_id,
+                    short_id=record.short_id,
+                    turn=record.turn,
+                    stop_reason=envelope.stop_reason,
+                    affected_files=report.affected_files,
                 )
 
-            if terminal == "succeeded" and envelope is not None and envelope.report is not None:
-                report = envelope.report
-                has_patch = bool(diff_text.strip())
+            if terminal == "succeeded" and envelope is not None and report is not None:
                 scheduled_timer = None
                 if (
                     report.followup_in_minutes is not None
@@ -1103,13 +1263,14 @@ class SentryTriageTask:
                     )
 
                 # Post-triage file-locus deduplication: if an unattended Turn 1 background task
-                # touches files already covered by an open AWAITING_REVIEW / PR_OPENED thread in
-                # the same repository, fold a 1-line footnote into that existing thread instead
-                # of opening a competing top-level alert.
+                # without a code patch touches files already covered by an open AWAITING_REVIEW /
+                # PR_OPENED thread in the same repository, fold a 1-line footnote into that
+                # existing thread instead of opening a competing top-level alert.
                 if (
                     record.turn == 1
                     and record.thread_ts is None
                     and record.task_kind != "slack_coding"
+                    and not has_patch
                     and report.affected_files
                 ):
                     overlaps = self.state.find_overlapping_open_issues(
@@ -1129,15 +1290,27 @@ class SentryTriageTask:
                             if record.permalink
                             else f"`{record.short_id}`"
                         )
-                        await self.channel.post_thread_message(
-                            ext_rec.thread_ts,  # type: ignore[arg-type]
-                            (
-                                f"🔗 *Coalesced overlapping `{record.task_kind}` signal* {ref_md} "
-                                f'(_"{record.title}"_ — shared locus: {files_md}). '
-                                f"Suppressed duplicate top-level thread."
-                            ),
-                            channel_id=self._task_channel(ext_rec),
-                        )
+                        coalesce_post_error: str | None = None
+                        try:
+                            await self.channel.post_thread_message(
+                                ext_rec.thread_ts,  # type: ignore[arg-type]
+                                (
+                                    f"🔗 *Coalesced overlapping `{record.task_kind}` signal* {ref_md} "
+                                    f'(_"{record.title}"_ — shared locus: {files_md}). '
+                                    f"Suppressed duplicate top-level thread."
+                                ),
+                                channel_id=self._task_channel(ext_rec),
+                            )
+                        except Exception as post_exc:  # noqa: BLE001
+                            coalesce_post_error = (
+                                f"Channel post failed: {type(post_exc).__name__}: {post_exc}"
+                            )
+                            log.exception(
+                                "triage.coalesce_post_failed",
+                                issue_id=record.issue_id,
+                                extant_issue_id=ext_rec.issue_id,
+                                error=coalesce_post_error,
+                            )
                         self.state.cancel_timers_for_issue(record.issue_id)
                         self.state.mark_status(
                             record.issue_id,
@@ -1147,6 +1320,7 @@ class SentryTriageTask:
                             channel_id=self._task_channel(ext_rec),
                             affected_files=report.affected_files,
                             resolved_ref=self._extract_current_ref(record),
+                            last_error=coalesce_post_error,
                         )
                         log.info(
                             "triage.coalesced_into_extant_thread",
@@ -1214,13 +1388,25 @@ class SentryTriageTask:
                         if envelope.usage.total_tokens > 0
                         else ""
                     )
-                thread_ts = await self.channel.post_triage_result(
-                    record=record,
-                    report=report,
-                    diff_text=diff_text,
-                    model_used=model_used,
-                    cost_line=cost_line,
-                )
+                thread_ts: str | None = record.thread_ts
+                post_error: str | None = None
+                try:
+                    thread_ts = await self.channel.post_triage_result(
+                        record=record,
+                        report=report,
+                        diff_text=diff_text,
+                        model_used=model_used,
+                        cost_line=cost_line,
+                    )
+                except Exception as post_exc:  # noqa: BLE001
+                    post_error = f"Channel post failed: {type(post_exc).__name__}: {post_exc}"
+                    log.exception(
+                        "triage.post_result_failed",
+                        issue_id=record.issue_id,
+                        short_id=record.short_id,
+                        turn=record.turn,
+                        error=post_error,
+                    )
                 next_review_status = (
                     IssueStatus.SNOOZED
                     if (scheduled_timer is not None and not has_patch)
@@ -1233,6 +1419,7 @@ class SentryTriageTask:
                     thread_ts=thread_ts,
                     channel_id=target_channel,
                     affected_files=report.affected_files,
+                    last_error=post_error,
                 )
                 if record.turn == 1 and record.task_kind == "sentry":
                     tests_label = "PASSED" if report.tests_passed else "FAILED/UNVERIFIED"
@@ -1245,15 +1432,16 @@ class SentryTriageTask:
                             f"Proposed fix: {report.fix_summary}"
                         ),
                     )
-                log.info(
-                    "triage.posted",
-                    issue_id=record.issue_id,
-                    short_id=record.short_id,
-                    task_kind=record.task_kind,
-                    model=model_used,
-                    cost_usd=round(turn_cost, 6),
-                    turn=record.turn,
-                )
+                if post_error is None:
+                    log.info(
+                        "triage.posted",
+                        issue_id=record.issue_id,
+                        short_id=record.short_id,
+                        task_kind=record.task_kind,
+                        model=model_used,
+                        cost_usd=round(turn_cost, 6),
+                        turn=record.turn,
+                    )
 
                 buffered_replies = self.state.pop_pending_feedback(record.issue_id)
                 if buffered_replies:
@@ -1275,10 +1463,10 @@ class SentryTriageTask:
             ):
                 err_msg = (
                     f"Worker stopped with stop_reason={envelope.stop_reason} "
-                    f"without producing a structured report"
+                    f"without producing a structured TriageReport"
                 )
             elif terminal == "succeeded" and (envelope is None or envelope.report is None):
-                err_msg = "Worker Job succeeded without producing a structured report"
+                err_msg = "Worker Job succeeded without producing a structured TriageReport"
             else:
                 err_msg = f"Worker Job ended with status={terminal}"
             preserved_conv_id = (
@@ -1359,7 +1547,6 @@ class SentryTriageTask:
                     )
                 await self.dispatch_pending()
                 continue
-
             self.state.mark_status(
                 record.issue_id,
                 IssueStatus.FAILED,
@@ -1378,20 +1565,28 @@ class SentryTriageTask:
                 f"{id_link} (`{record.project_slug}`): "
                 f"`{err_msg}` — reply in this thread to retry."
             )
-            if record.thread_ts:
-                await self.channel.post_thread_message(
-                    record.thread_ts, failure_text, channel_id=target_channel
-                )
-            else:
-                new_ts = await self.channel.post_channel_message(
-                    failure_text, channel_id=target_channel
-                )
-                self.state.mark_status(
-                    record.issue_id,
-                    IssueStatus.FAILED,
-                    thread_ts=new_ts,
-                    channel_id=target_channel,
-                    last_error=err_msg,
+            try:
+                if record.thread_ts:
+                    await self.channel.post_thread_message(
+                        record.thread_ts, failure_text, channel_id=target_channel
+                    )
+                else:
+                    new_ts = await self.channel.post_channel_message(
+                        failure_text, channel_id=target_channel
+                    )
+                    self.state.mark_status(
+                        record.issue_id,
+                        IssueStatus.FAILED,
+                        thread_ts=new_ts,
+                        channel_id=target_channel,
+                        last_error=err_msg,
+                    )
+            except Exception as fail_post_exc:  # noqa: BLE001
+                log.exception(
+                    "triage.failure_post_failed",
+                    issue_id=record.issue_id,
+                    turn=record.turn,
+                    error=str(fail_post_exc),
                 )
 
     async def process_due_timers(self, now: datetime | None = None) -> int:

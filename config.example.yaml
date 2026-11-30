@@ -14,6 +14,17 @@ plugin_sources:
 #    Supports `${ENV_VAR:-default}` interpolation from Kubernetes Secrets, and can also be
 #    overridden by `AGY_PLUGIN_<ID>_<FIELD>` environment variables.
 plugins:
+  sentry_triage:
+    enabled: true
+    poll_interval_seconds: 180
+    lookback_query: "is:unresolved level:[error,fatal] firstSeen:-24h"
+    ignore_title_patterns:
+      - "Edge device silence fault"
+    ignore_frame_path_patterns:
+      - "/Users/"
+      - "\\.gemini/antigravity/worktrees/"
+    max_release_lag_commits: 50
+
   repo_healer:
     enabled: true
     default_repo: "your-org/your-app"

@@ -13,11 +13,17 @@ data:
       organization_slug: example-org
       base_url: https://us.sentry.io
       poll_interval_seconds: 180
-      lookback_query: "is:unresolved firstSeen:-24h"
+      lookback_query: "is:unresolved level:[error,fatal] firstSeen:-24h"
       max_issues_per_poll: 5
       settle_seconds: 180
       min_events_bypass_settle: 2
       regression_cooldown_seconds: 3600
+      ignore_title_patterns:
+        - "Edge device silence fault"
+      ignore_frame_path_patterns:
+        - "/Users/"
+        - "\\.gemini/antigravity/worktrees/"
+      max_release_lag_commits: 50
       worker_backend: sdk
 
     projects: {}
